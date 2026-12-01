@@ -5,12 +5,13 @@
 // nothing to report is left out rather than rendered empty.
 
 use crate::time::{format_reset_countdown, parse_duration_to_minutes};
-use crate::usage::UsageResponse;
+use crate::{PromptCache, RateLimits};
 
 const SEPARATOR_COLOR: &str = "\x1b[38;5;175m";
 const INPUT_TOKEN_COLOR: &str = "\x1b[38;5;150m";
 const OUTPUT_TOKEN_COLOR: &str = "\x1b[38;5;180m";
 const ICON_COLOR: &str = "\x1b[38;5;245m";
+const COLD_CACHE_COLOR: &str = "\x1b[38;5;75m";
 const RESET: &str = "\x1b[0m";
 
 const GRADIENT_COLORS: [&str; 6] = [
@@ -94,6 +95,18 @@ fn get_usage_color(utilization: f64, plain: bool) -> &'static str {
     }
 }
 
+// Inverted against the rest of the line on purpose: here warm means a healthy cache.
+fn get_cache_color(hit_pct: u64, plain: bool) -> &'static str {
+    if plain {
+        return "";
+    }
+    match hit_pct {
+        p if p >= 80 => "\x1b[38;5;216m",
+        p if p >= 50 => "\x1b[38;5;187m",
+        _ => "\x1b[38;5;117m",
+    }
+}
+
 // Steps along the model name's ramp so a higher effort reads hotter. `max`
 // takes the red-to-amber sweep Claude Code's /effort picker gives it. A level
 // Claude Code adds later falls back to the muted icon colour.
@@ -138,13 +151,18 @@ pub struct Model<'a> {
     pub effort: Option<&'a str>,
 }
 
+pub struct Context {
+    pub percentage: f64,
+    pub window_size: u64,
+}
+
 pub fn format_statusline(
     model: &Model,
-    context_percentage: f64,
-    context_window_size: u64,
+    context: &Context,
     session_duration: &str,
     token_metrics: &str,
-    usage: Option<&UsageResponse>,
+    prompt_cache: Option<&PromptCache>,
+    rate_limits: Option<&RateLimits>,
     plain: bool,
 ) -> String {
     let mut components = Vec::with_capacity(8);
@@ -153,7 +171,12 @@ pub fn format_statusline(
     let icon_color = if plain { "" } else { ICON_COLOR };
     let input_token_color = if plain { "" } else { INPUT_TOKEN_COLOR };
     let output_token_color = if plain { "" } else { OUTPUT_TOKEN_COLOR };
+    let cold_cache_color = if plain { "" } else { COLD_CACHE_COLOR };
     let reset = if plain { "" } else { RESET };
+    let Context {
+        percentage: context_percentage,
+        window_size: context_window_size,
+    } = *context;
 
     components.push(format_gradient_text(model.name, plain));
     if let Some(level) = model.effort {
@@ -184,26 +207,42 @@ pub fn format_statusline(
         ));
     }
 
-    if let Some(usage) = usage {
-        let five_hour_pct = usage
+    if let Some(cache) = prompt_cache {
+        if let (Some(ratio), Some(1..)) = (cache.hit_ratio, cache.requests) {
+            if cache.warm == Some(false) {
+                components.push(format!("{}cold", cold_cache_color));
+            } else {
+                let pct = (ratio * 100.0).round() as u64;
+                let color = get_cache_color(pct, plain);
+                let mut cache_str = format!("{}{}%", color, pct);
+                if let Some(countdown) = cache.expires_at.and_then(format_reset_countdown) {
+                    cache_str.push_str(&format!("{} ({})", icon_color, countdown));
+                }
+                components.push(cache_str);
+            }
+        }
+    }
+
+    if let Some(limits) = rate_limits {
+        let five_hour_pct = limits
             .five_hour
             .as_ref()
-            .and_then(|w| w.utilization)
+            .and_then(|w| w.used_percentage)
             .map(|u| u.round() as u64);
-        let seven_day_pct = usage
+        let seven_day_pct = limits
             .seven_day
             .as_ref()
-            .and_then(|w| w.utilization)
+            .and_then(|w| w.used_percentage)
             .map(|u| u.round() as u64);
-        let five_hour_countdown = usage
+        let five_hour_countdown = limits
             .five_hour
             .as_ref()
-            .and_then(|w| w.resets_at.as_deref())
+            .and_then(|w| w.resets_at)
             .and_then(format_reset_countdown);
-        let seven_day_countdown = usage
+        let seven_day_countdown = limits
             .seven_day
             .as_ref()
-            .and_then(|w| w.resets_at.as_deref())
+            .and_then(|w| w.resets_at)
             .and_then(format_reset_countdown);
 
         if five_hour_pct.is_some() || seven_day_pct.is_some() {
@@ -239,6 +278,27 @@ pub fn format_statusline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RateLimitWindow;
+    use std::time::SystemTime;
+
+    const MODEL: Model = Model {
+        name: "Opus 5.5",
+        effort: None,
+    };
+    const CONTEXT: Context = Context {
+        percentage: 0.0,
+        window_size: 0,
+    };
+
+    // The countdown reads the clock itself; the extra 30 seconds keeps the
+    // rendered minute stable while the test runs.
+    fn in_secs(offset: u64) -> u64 {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        now + offset + 30
+    }
 
     #[test]
     fn effort_follows_model_name() {
@@ -246,10 +306,51 @@ mod tests {
             name: "Opus 5.5",
             effort: Some("high"),
         };
-        let line = format_statusline(&model, 0.0, 0, "0m", "0/0", None, true);
+        let line = format_statusline(&model, &CONTEXT, "0m", "0/0", None, None, true);
         assert_eq!(
             line,
             "Opus 5.5 \u{276F} high \u{276F} 0% \u{276F} 0m \u{276F} 0/0"
+        );
+    }
+
+    #[test]
+    fn prompt_cache_shows_hit_ratio_and_expiry_or_cold() {
+        let warm = PromptCache {
+            warm: Some(true),
+            expires_at: Some(in_secs(54 * 60)),
+            requests: Some(14),
+            hit_ratio: Some(0.906),
+        };
+        let line = format_statusline(&MODEL, &CONTEXT, "0m", "0/0", Some(&warm), None, true);
+        assert_eq!(
+            line,
+            "Opus 5.5 \u{276F} 0% \u{276F} 0m \u{276F} 0/0 \u{276F} 91% (54m)"
+        );
+
+        let cold = PromptCache {
+            warm: Some(false),
+            ..warm
+        };
+        let line = format_statusline(&MODEL, &CONTEXT, "0m", "0/0", Some(&cold), None, true);
+        assert_eq!(
+            line,
+            "Opus 5.5 \u{276F} 0% \u{276F} 0m \u{276F} 0/0 \u{276F} cold"
+        );
+    }
+
+    #[test]
+    fn rate_limits_render_seven_day_window_alone() {
+        let limits = RateLimits {
+            five_hour: None,
+            seven_day: Some(RateLimitWindow {
+                used_percentage: Some(41.2),
+                resets_at: Some(in_secs(3 * 86_400 + 13 * 3_600)),
+            }),
+        };
+        let line = format_statusline(&MODEL, &CONTEXT, "0m", "0/0", None, Some(&limits), true);
+        assert_eq!(
+            line,
+            "Opus 5.5 \u{276F} 0% \u{276F} 0m \u{276F} 0/0 \u{276F} 7d:41% (3d13h)"
         );
     }
 }

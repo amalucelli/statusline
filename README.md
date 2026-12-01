@@ -12,9 +12,12 @@ It shows:
 - Reasoning effort — `high`
 - Context usage — `9%`
 - Session duration — `0m`
-- Input / output tokens — `92k/182`
+- Context tokens / last reply's output tokens — `725k/197`
+- Prompt cache hit ratio and time until it expires — `91% (54m)`, warm colours for a high hit ratio and blue when cold
 - 5-hour usage limit and reset countdown — `5h:2% (4h17m)`
 - 7-day usage limit and reset countdown — `7d:42% (2d10h)`
+
+The usage limits come from Claude Code, on Pro, Max, and Ultra plans. Claude Code reports them after the first response; the last values are kept so they show at session start.
 
 ## Install
 
